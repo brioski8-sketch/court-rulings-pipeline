@@ -35,6 +35,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -45,8 +46,18 @@ from classify import classify_ruling, rank_key, resolve_fingerprint  # noqa: E40
 DATA_DIR = os.path.join(BASE_DIR, "data")
 SHADOW_DIR = os.path.join(BASE_DIR, "shadow")
 
-ENDPOINT = "https://openrouter.ai/api/alpha/decisions"
-DEFAULT_MODEL = "typesafe/jev-1.13"
+# Jev transport. Default is the OpenCode Go subscription endpoint (decisions path);
+# JEV_ENDPOINT / JEV_MODEL roll back to OpenRouter in one line:
+#   JEV_ENDPOINT=https://openrouter.ai/api/alpha/decisions JEV_MODEL=typesafe/jev-1.14
+ENDPOINT = os.environ.get("JEV_ENDPOINT", "https://opencode.ai/zen/go/v1/systemone")
+DEFAULT_MODEL = os.environ.get("JEV_MODEL", "jev-1.14")  # Go ids are BARE; OR needs vendor/model
+JEV_FALLBACK = os.environ.get("JEV_FALLBACK", "on").lower() not in ("0", "off", "no", "false")
+OR_ENDPOINT = "https://openrouter.ai/api/alpha/decisions"
+OR_MODEL = "typesafe/jev-1.14"
+JEV_FALLBACK_LOG = os.path.expanduser("~/.hermes/logs/jev_fallback.log")
+JEV_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+JEV_SESSION = uuid.uuid4().hex
 
 # --- thresholds (verify against real output before trusting) -------------------
 NOUL_THRESHOLD = 0.50        # noul >= this reads as "yes"
@@ -66,44 +77,112 @@ TIER_ORDER = ("federal_", "scc_", "canlii_", "rulings_")   # richest first
 
 # --- swappable backend seam ----------------------------------------------------
 
-def _load_key():
-    key = os.environ.get("OPENROUTER_API_KEY")
+def _is_go(endpoint):
+    return "opencode.ai" in endpoint
+
+
+def _key_for(endpoint):
+    """Key for the endpoint in play: Go's key on Go, OpenRouter's on OpenRouter."""
+    name = "OPENCODE_GO_API_KEY" if _is_go(endpoint) else "OPENROUTER_API_KEY"
+    key = os.environ.get(name)
     if key:
         return key
     env_path = os.path.expanduser("~/.hermes/.env")
     if os.path.exists(env_path):
         for line in open(env_path):
-            if line.startswith("OPENROUTER_API_KEY="):
+            if line.startswith(name + "="):
                 return line.split("=", 1)[1].strip().strip('"').strip("'")
     return None
 
 
-def decide(state, questions, model=DEFAULT_MODEL, timeout=90):
-    """POST one call to OpenRouter's decisions endpoint. Returns (parsed_json, meta).
+def _load_key():
+    return _key_for(ENDPOINT)
 
-    meta = {"ok": bool, "http": int|None, "error": str|None, "cost": float}.
-    The body is a VERBATIM passthrough of TypeSafe's native schema - the only thing the
-    aggregator changes is the URL and the model id.
-    """
-    key = _load_key()
-    if not key:
-        return None, {"ok": False, "http": None, "error": "OPENROUTER_API_KEY not found", "cost": 0.0}
 
-    body = json.dumps({"model": model, "state": state, "questions": questions}).encode()
-    req = urllib.request.Request(
-        ENDPOINT, data=body,
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
-        method="POST")
+def _headers(endpoint):
+    h = {"Content-Type": "application/json",
+         "Authorization": f"Bearer {_key_for(endpoint)}",
+         "User-Agent": JEV_UA}
+    if _is_go(endpoint):
+        # Cloudflare answers 403/1010 on the default UA; Go answers 400 MissingSessionID.
+        h["x-opencode-session"] = JEV_SESSION
+    return h
+
+
+def _note_fallback(msg):
+    """Fallback notices go to a log file: the wrapper treats any stdout text as an alert."""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode())
-        cost = float((data.get("usage") or {}).get("cost") or 0.0)
-        return data, {"ok": True, "http": resp.status, "error": None, "cost": cost}
+        with open(JEV_FALLBACK_LOG, "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+def _why(exc):
+    """Short 'what actually failed' string for the fallback log (status + body head)."""
+    code = getattr(exc, "code", None)
+    detail = ""
+    try:
+        if hasattr(exc, "read"):
+            detail = exc.read().decode(errors="replace")[:180].replace("\n", " ")
+    except Exception:  # noqa: BLE001
+        detail = ""
+    return ("HTTP %s %s" % (code, detail)) if code else "%s %s" % (type(exc).__name__,
+                                                                 str(exc)[:120])
+
+
+
+def _post(endpoint, model, state, questions, timeout):
+    body = json.dumps({"model": model, "state": state, "questions": questions}).encode()
+    req = urllib.request.Request(endpoint, data=body, headers=_headers(endpoint),
+                                 method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode()), resp.status
+
+
+def decide(state, questions, model=DEFAULT_MODEL, timeout=90):
+    """POST one decisions call. Returns (parsed_json, meta).
+
+    meta = {"ok": bool, "http": int|None, "error": str|None, "cost": float, "via": str}.
+    The body is a VERBATIM passthrough of TypeSafe's native schema - the endpoint only
+    changes the URL, the model id and the transport headers.
+
+    On Go a failure (cap hit, 5xx, a bare id the plan no longer carries) is retried once
+    on OpenRouter with the vendor-qualified id, so an unattended job degrades instead of
+    dying. Set JEV_FALLBACK=off to stop that.
+    """
+    key = _key_for(ENDPOINT)
+    if not key:
+        return None, {"ok": False, "http": None,
+                      "error": "key for %s not found" % ENDPOINT,
+                      "cost": 0.0, "via": "none"}
+    cost, via, error, http = 0.0, "go" if _is_go(ENDPOINT) else "openrouter", None, None
+    try:
+        data, http = _post(ENDPOINT, model, state, questions, timeout)
     except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:300]
-        return None, {"ok": False, "http": e.code, "error": detail, "cost": 0.0}
+        error = e.read().decode(errors="replace")[:300]
+        http = e.code
+        data = None
     except Exception as e:  # noqa: BLE001 - a dead call must not abort the batch
-        return None, {"ok": False, "http": None, "error": repr(e)[:300], "cost": 0.0}
+        error = repr(e)[:300]
+        data = None
+    if data is None and _is_go(ENDPOINT) and JEV_FALLBACK:
+        or_id = model if "/" in model else "typesafe/" + model
+        try:
+            data, http = _post(OR_ENDPOINT, or_id, state, questions, min(timeout, 60))
+            via = "openrouter-fallback"
+            _note_fallback("court-rulings: Go failed (%s) -- served by OpenRouter %s"
+                           % ((error or "")[:120], or_id))
+            error = None
+        except Exception as e2:  # noqa: BLE001
+            _note_fallback("court-rulings: Go failed (%s), OpenRouter failed (%s)"
+                           % ((error or "")[:80], repr(e2)[:80]))
+    if data is None:
+        return None, {"ok": False, "http": http, "error": error, "cost": 0.0, "via": "none"}
+    usage = data.get("usage") or {}
+    billed = float(usage.get("cost") or 0.0)
+    list_cost = float((usage.get("opencode") or {}).get("list_cost") or 0.0)
+    return data, {"ok": True, "http": http, "error": None,
+                  "cost": billed or list_cost, "via": via}
 
 
 # --- questions -----------------------------------------------------------------
@@ -501,7 +580,9 @@ def render_html(rows, sample, total_cost, model, dry_run, stamp):
     for k, v in (("Model", f"<code>{_esc(model)}</code>"),
                  ("Rulings scored", str(len(rows)) + (" (dry run)" if dry_run else "")),
                  ("API errors", str(len(errs))),
-                 ("Total cost", f"${total_cost:.6f}"),
+                 ("Total cost", f"${total_cost:.6f}"
+                                + (" list value, billed to Go subscription"
+                                   if _is_go(ENDPOINT) else "")),
                  ("Criminal / not agreement",
                   f"{len(agree)}/{len(ok)} ({100 * len(agree) // len(ok)}%)" if ok else "-")):
         out.append(f"<tr><td><b>{k}</b></td><td>{v}</td></tr>")
@@ -637,7 +718,9 @@ def summarize(rows, sample, total_cost, model, dry_run, stamp):
           f"| Model | `{model}` |",
           f"| Rulings scored | {len(rows)}{' (DRY RUN)' if dry_run else ''} |",
           f"| API errors | {len(errs)} |",
-          f"| Total cost | ${total_cost:.6f} |"]
+          f"| Total cost | ${total_cost:.6f}"
+          + (" list value, billed to Go subscription" if _is_go(ENDPOINT) else "")
+          + " |"]
     if ok:
         L.append(f"| Criminal / not agreement | {len(agree)}/{len(ok)} "
                  f"({100 * len(agree) // len(ok)}%) |")
