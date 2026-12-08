@@ -234,11 +234,16 @@ def analyze_hansard(entries):
     return analysis
 
 
-def generate_briefing(rulings):
-    """Generate a summary briefing of recent rulings."""
+def generate_briefing(rulings, verdicts=None, classifier_stats=None):
+    """Generate a summary briefing of recent rulings.
+
+    `verdicts` maps fingerprint -> Jev verdict (jev_classify.score_window). Records without
+    a verdict fall back to the keyword classifier, and the brief says so.
+    """
+    verdicts = verdicts or {}
     classified = []
     for r in rulings:
-        info = classify_ruling(r)
+        info = classify_ruling(r, jev=verdicts.get(resolve_fingerprint(r)))
         info["item"] = r
         classified.append(info)
 
@@ -308,7 +313,40 @@ def generate_briefing(rulings):
                          if c.get("coverage_tier") == "full_text"
                          and not c.get("is_ontario")][:5],
         "all": classified,
+        # Classification provenance + the rows a JP should eyeball himself.
+        "classifier_stats": classifier_stats or {},
+        "borderline": _borderline(classified),
+        "kw_changes": [
+            {"citation": c["item"].get("neutral_citation") or c["item"].get("title", ""),
+             "kw": c.get("kw_bucket"), "jev": c.get("jp_bucket")}
+            for c in classified
+            if c.get("classifier") == "jev" and c.get("kw_bucket") != c.get("jp_bucket")
+        ],
     }
+
+
+def _borderline(classified):
+    """Rows where the model's read is thin enough that a JP should look, not the brief."""
+    out = []
+    for c in classified:
+        j = c.get("jev") or {}
+        if c.get("classifier") != "jev":
+            continue
+        if j.get("low_confidence"):
+            out.append({
+                "citation": c["item"].get("neutral_citation") or c["item"].get("title", ""),
+                "title": c["item"].get("title", ""),
+                "bucket": c.get("jp_bucket"),
+                "kw_bucket": c.get("kw_bucket"),
+                "matter_type": j.get("matter_type"),
+                "criminal_p": j.get("deciding_p"),
+                "frame_p": j.get("frame_p"),
+            })
+    return out[:10]
+
+
+def _fmt_p(p):
+    return "n/a" if p is None else f"{p:.2f}"
 
 
 def format_briefing_text(briefing, hansard_analysis):
@@ -319,6 +357,17 @@ def format_briefing_text(briefing, hansard_analysis):
     lines.append(f"  {briefing['timestamp']}")
     lines.append("\u2550" * 60)
     lines.append("")
+
+    # ── Classification provenance ──
+    _st = briefing.get("classifier_stats") or {}
+    if _st:
+        if _st.get("stop_reason"):
+            lines.append(f"Classification: KEYWORDS (Jev unavailable — {_st.get('stop_reason')}; "
+                         f"{_st.get('scored', 0)} scored, {_st.get('errors', 0)} error(s))")
+        else:
+            lines.append(f"Classification: Jev (jev-1.14) — {_st.get('scored', 0)} scored, "
+                         f"{_st.get('cached', 0)} cached, {_st.get('errors', 0)} error(s)")
+        lines.append("")
 
     # ── Rulings Summary ──
     lines.append(f"Total rulings found: {briefing['total_rulings']}")
@@ -493,6 +542,19 @@ def format_briefing_text(briefing, hansard_analysis):
         lines.append("─" * 60)
         _render_entries(_entries, len(_entries))
 
+    # Rows the model itself was unsure about. Shown, never silently bucketed.
+    _bl = briefing.get("borderline") or []
+    if _bl:
+        lines.append("")
+        lines.append("\u2500" * 60)
+        lines.append(f"  BORDERLINE \u2014 NEEDS REVIEW ({len(_bl)})")
+        lines.append("\u2500" * 60)
+        for b in _bl:
+            lines.append(f"  \u2022 {b['citation']} \u2014 {b['title']}")
+            lines.append(f"    jev={b['bucket']} (kw={b['kw_bucket']}, "
+                         f"criminal p={_fmt_p(b.get('criminal_p'))}, "
+                         f"frame={_fmt_p(b.get('frame_p'))}, {b.get('matter_type')})")
+
     # Any full-text judgment not shown above is still listed, so retrieving a real
     # judgment never results in displaying none of them.
     _left = briefing.get("fulltext_leftover") or []
@@ -520,6 +582,12 @@ def save_briefing(briefing_text):
 
 
 def main():
+    # --window <path> replays a saved window instead of pulling the data tiers again. The
+    # Jev retry job uses it so a brief reclassified later is generated from the SAME week,
+    # not from whatever a re-pull would return.
+    window_override = None
+    if len(sys.argv) >= 3 and sys.argv[1] == "--window":
+        window_override = sys.argv[2]
     cutoff_date = get_last_report_cutoff()
     print(f"Reporting cutoff: {cutoff_date} (only rulings from {cutoff_date} onward)")
 
@@ -538,6 +606,23 @@ def main():
     rulings = [r for r in rulings if decision_date_of(r) >= cutoff_date]
     print(f"  merged to {_before} unique rulings; {len(rulings)} decided {cutoff_date} onward "
           f"(dropped {_undated} undated, {_before - _undated - len(rulings)} decided before cutoff)")
+
+    if window_override:
+        with open(window_override) as f:
+            rulings = [json.loads(line) for line in f if line.strip()]
+        print(f"  window replay: {len(rulings)} rulings from {window_override}")
+
+    # Snapshot the window so a later reclassification (Jev retry) sees exactly these records.
+    try:
+        _win_path = os.path.join(REPORTS_DIR,
+                                 f"window_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.jsonl")
+        with open(_win_path, "w") as f:
+            for _r in rulings:
+                f.write(json.dumps(_r, default=str) + "\n")
+        print(f"  window saved: {_win_path}")
+    except OSError as e:
+        print(f"  (could not save window snapshot: {e})")
+
     hansard = load_recent_data("hansard_", cutoff_date=cutoff_date)
 
     print(f"Loaded {len(rulings)} rulings, {len(hansard)} Hansard entries")
@@ -551,9 +636,22 @@ def main():
         print("Briefing skipped — nothing new to report.")
         return
 
-    briefing = generate_briefing(rulings)
-    hansard_analysis = analyze_hansard(hansard) if hansard else None
+    # Jev classifies; keywords remain the fallback. Score once, here, and hand the verdicts
+    # to every consumer that reads this window.
+    verdicts, jstats = {}, {}
+    try:
+        import jev_classify
+        verdicts, jstats = jev_classify.score_window(rulings)
+        print(f"  classification: jev scored={jstats.get('scored')} "
+              f"cached={jstats.get('cached')} errors={jstats.get('errors')}"
+              + (f" stop={jstats.get('stop_reason')}" if jstats.get("stop_reason") else ""))
+    except Exception as e:  # noqa: BLE001 — classification must never kill the brief
+        jstats = {"stop_reason": "import_error", "error_detail": repr(e)[:160],
+                  "scored": 0, "cached": 0, "errors": 1}
+        print(f"  classification: Jev unavailable ({e}) — publishing keyword-labelled brief")
 
+    briefing = generate_briefing(rulings, verdicts=verdicts, classifier_stats=jstats)
+    hansard_analysis = analyze_hansard(hansard) if hansard else None
     briefing_text = format_briefing_text(briefing, hansard_analysis)
     print("\n" + briefing_text)
 

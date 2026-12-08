@@ -321,7 +321,64 @@ def _split_issue_blocks(text):
     return out
 
 
-def classify_ruling(item):
+JEV_FRAME_MIN = 0.35   # below this the model says it could not read the record
+JEV_NOUL_MIN = 0.50    # yes/no decision threshold
+
+
+def _bucket_from_jev(jev):
+    """Turn a Jev verdict into the JP axes, or None when the record was unreadable.
+
+    Provincial is tested independently of `criminal_matter`: a POA/regulatory prosecution is
+    quasi-criminal, and an accurate model answers criminal_matter=false for it. Gating
+    provincial behind the criminal pick is what made that bucket unreachable.
+    """
+    if not isinstance(jev, dict):
+        return None
+    frame = jev.get("frame_ok_noul")
+    if frame is None or frame < JEV_FRAME_MIN:
+        return None
+    crim = (jev.get("criminal_matter_noul") or 0) >= JEV_NOUL_MIN
+    charter = crim and (jev.get("charter_issue_noul") or 0) >= JEV_NOUL_MIN
+    bail = crim and (jev.get("bail_related_noul") or 0) >= JEV_NOUL_MIN
+    mt = (jev.get("matter_type") or "").lower()
+    provincial = "provincial" in mt or "regulatory" in mt
+    if charter:
+        bucket = "charter"
+    elif bail:
+        bucket = "bail"
+    elif provincial:
+        bucket = "provincial"
+    elif crim:
+        bucket = "criminal"
+    else:
+        bucket = "other"
+    return {
+        "jp_bucket": bucket,
+        "is_charter": bucket == "charter",
+        "is_bail": bucket == "bail",
+        "is_provincial_offence": bucket == "provincial",
+        # A POA prosecution is quasi-criminal and the keyword path already read it that way.
+        "is_criminal": bucket in ("charter", "bail", "criminal", "provincial"),
+        "deciding_p": (jev.get("criminal_matter_noul") or 0),
+        "frame_p": frame,
+        "matter_type": jev.get("matter_type"),
+        "low_confidence": (
+            (frame is not None and frame < 0.45)
+            or (0.40 <= (jev.get("criminal_matter_noul") or 0) <= 0.65)
+            or (crim and (jev.get("matter_type") or "").lower().startswith("other"))
+        ),
+    }
+
+
+def classify_ruling(item, jev=None):
+    """Classify one ruling.
+
+    `jev` is an optional TypeSafe verdict dict (see jev_classify.py). When present and the
+    model could actually read the record, its judgement replaces the keyword flags and the
+    JP bucket; the keyword result is kept beside it as `kw_bucket` for diffing. When `jev`
+    is None the return value is EXACTLY the pre-Jev shape — no new keys — so existing
+    consumers, snapshots and tests are untouched.
+    """
     court = (item.get("court") or court_from_citation(item) or "").lower()
 
     title = (item.get("title") or "")
@@ -393,6 +450,24 @@ def classify_ruling(item):
         + (2 if is_ontario else 0)   # Ontario weighting
     )
 
+    # Jev REPLACES the flags only after `relevance` is computed, so ranking stays on the
+    # keyword importance scale — a deliberate one-change-at-a-time decision (2026-12-07).
+    jev_extra = {}
+    if jev is not None:
+        jb = _bucket_from_jev(jev)
+        jev_extra = {"kw_bucket": jp_bucket, "kw_is_criminal": is_criminal}
+        if jb is None:
+            jev_extra["classifier"] = "keywords"
+            jev_extra["fallback_reason"] = "unreadable_record"
+        else:
+            jev_extra["classifier"] = "jev"
+            jev_extra["jev"] = jb
+            jp_bucket = jb["jp_bucket"]
+            is_charter = jb["is_charter"]
+            is_bail = jb["is_bail"]
+            is_provincial = jb["is_provincial_offence"]
+            is_criminal = jb["is_criminal"]
+
     # `publishedAfter` filters on when CanLII POSTED a decision, not when it was
     # decided — courts and CanLII backfill old judgments constantly. Without this,
     # a 2020 sentencing appears in "this week's rulings". Historical additions are
@@ -424,6 +499,7 @@ def classify_ruling(item):
         "coverage_tier": item.get("coverage_tier")
                          or ("full_text" if (full_text or judgment_text) else "metadata_only"),
         "combined_relevance": relevance,
+        **jev_extra,
     }
 
 
