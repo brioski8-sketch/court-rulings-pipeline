@@ -80,10 +80,30 @@ step "Step 5/7: English full-text backfill" $PY backfill_text.py --limit 40
 step "Step 6/7: Ontario Hansard debates" $PY pull_hansard.py
 
 echo "=== Step 7/7: Generating briefing ==="
-if ! $PY analyze_rulings.py; then
+BRIEF_LOG=$(mktemp)
+if ! $PY analyze_rulings.py 2>&1 | tee "$BRIEF_LOG"; then
   echo "!! FATAL: briefing generation failed."
+  rm -f "$BRIEF_LOG"
   exit 1
 fi
+
+# Plan B (2026-12-12): analyze_rulings.py exits 0 even when it wrote nothing, so the
+# wrapper verifies the deliverable it was just told about. It names the file itself
+# ("Briefing saved to: <path>"), which avoids guessing between the .txt and .md copies.
+# A quiet week is NOT a failure — the script says "Briefing skipped" and advances the
+# marker, and asserting a file then would fire a false alarm every slow week.
+BRIEF_PATH=$(sed -n 's/^Briefing saved to: //p' "$BRIEF_LOG" | tail -1 | tr -d '\r' | sed 's/[[:space:]]*$//')
+if grep -q "Briefing skipped" "$BRIEF_LOG"; then
+  echo "NOTE: quiet week — no briefing written (marker advanced)."
+elif [ -z "$BRIEF_PATH" ]; then
+  echo "!! FATAL: analyze_rulings.py exited 0 but never reported saving a briefing." >&2
+  rm -f "$BRIEF_LOG"
+  exit 4
+elif ! "$HOME/.hermes/scripts/assert_output_file.sh" "$BRIEF_PATH" "Court Rulings briefing"; then
+  rm -f "$BRIEF_LOG"
+  exit 4
+fi
+rm -f "$BRIEF_LOG"
 
 echo ""
 if [ ${#FAILED[@]} -gt 0 ]; then
